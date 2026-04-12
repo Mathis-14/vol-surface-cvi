@@ -26,6 +26,8 @@ dev = [
     "mypy>=1.10",
     "ipykernel>=6.29",
     "jupyter>=1.0",
+    "pandas-stubs>=3.0.0.260204",
+    "scipy-stubs>=1.17.1.3",
 ]
 
 [build-system]
@@ -48,7 +50,7 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
-ignore = ["E501"]
+ignore = ["E501", "N802", "N803", "N806"]  # uppercase math variables (B, M, T, F, K) are standard in quant finance
 
 [tool.mypy]
 python_version = "3.11"
