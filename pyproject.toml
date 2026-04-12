@@ -16,6 +16,8 @@ dependencies = [
     "pandas>=2.0",
     "yfinance>=0.2.30",
     "matplotlib>=3.7",
+    "pyarrow>=23.0.1",
+    "plotly>=6.7.0",
 ]
 
 [dependency-groups]

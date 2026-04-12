@@ -7,11 +7,20 @@ Processing steps (SPY):
 4. Compute z = log(K/F) / (sigma_star * sqrt(T)) for each option
 5. Filter: keep options with z in [z_min, z_max], IV in [1%, 450%]
 6. Select tightest quotes across calls and puts
+
+Processing steps (BTC / Deribit):
+1. Fetch all BTC option instruments from Deribit public API
+2. Fetch order book summaries (bid/ask IV, mark IV, underlying price)
+3. Group by expiry, use Deribit-provided underlying (future) as forward
+4. Estimate sigma_star per expiry from near-ATM mark IVs
+5. Compute z, filter, and build MarketSlice
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import json
+import urllib.request
 from typing import Any
 
 import numpy as np
@@ -280,6 +289,246 @@ def _process_expiry(
 
     vega_bid = np.where(has_bid, black_scholes_vega(F, df["strike"].values, T, 0.0, iv_bid), 0.0)
     vega_ask = np.where(has_ask, black_scholes_vega(F, df["strike"].values, T, 0.0, iv_ask), 0.0)
+
+    return MarketSlice(
+        T=T,
+        F=F,
+        sigma_star=sigma_star,
+        z=z_arr,
+        k=k_arr,
+        v_mid=v_mid,
+        v_bid=v_bid,
+        v_ask=v_ask,
+        vega_bid=vega_bid,
+        vega_ask=vega_ask,
+        has_bid=has_bid,
+        has_ask=has_ask,
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Deribit BTC data pipeline
+# ══════════════════════════════════════════════════════════════════════════
+
+DERIBIT_API = "https://www.deribit.com/api/v2/public"
+
+
+def _deribit_get(method: str, params: dict[str, str] | None = None) -> Any:
+    """Call a Deribit public API endpoint and return the JSON result."""
+    url = f"{DERIBIT_API}/{method}"
+    if params:
+        query = "&".join(f"{k}={v}" for k, v in params.items())
+        url = f"{url}?{query}"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode())
+    if "error" in data:
+        raise ValueError(f"Deribit API error: {data['error']}")
+    return data["result"]
+
+
+def load_btc_options(
+    currency: str = "BTC",
+    min_dte: int = 3,
+    max_dte: int = 365,
+    iv_min: float = 0.05,
+    iv_max: float = 5.00,
+    z_range: tuple[float, float] = (-6.0, 6.0),
+    near_atm_threshold: float = 0.10,
+    min_options_per_expiry: int = 8,
+) -> list[MarketSlice]:
+    """Load and process BTC option data from Deribit public API.
+
+    Parameters
+    ----------
+    currency : 'BTC' or 'ETH'
+    min_dte / max_dte : filter expiries by days to expiry
+    iv_min / iv_max : IV filter bounds (as decimals)
+    z_range : (z_min, z_max) filter on normalized moneyness
+    near_atm_threshold : |k| threshold for sigma_star estimation
+    min_options_per_expiry : skip expiry if fewer options survive filtering
+
+    Returns
+    -------
+    List of MarketSlice, one per expiry, sorted by T.
+    """
+    # Fetch all active option instruments
+    instruments = _deribit_get(
+        "get_instruments", {"currency": currency, "kind": "option", "expired": "false"}
+    )
+
+    # Fetch order book summaries for all options at once
+    summaries = _deribit_get(
+        "get_book_summary_by_currency", {"currency": currency, "kind": "option"}
+    )
+    summary_map: dict[str, dict[str, Any]] = {s["instrument_name"]: s for s in summaries}
+
+    # Group instruments by expiry
+    now = dt.datetime.now(dt.UTC)
+    expiry_groups: dict[str, list[dict[str, Any]]] = {}
+
+    for inst in instruments:
+        name = inst["instrument_name"]
+        if name not in summary_map:
+            continue
+
+        # Parse expiry timestamp (ms)
+        expiry_ts = inst["expiration_timestamp"] / 1000.0
+        expiry_dt = dt.datetime.fromtimestamp(expiry_ts, tz=dt.UTC)
+        dte = (expiry_dt - now).total_seconds() / 86400.0
+        if dte < min_dte or dte > max_dte:
+            continue
+
+        expiry_key = inst["instrument_name"].split("-")[1]  # e.g. "28JUN25"
+        if expiry_key not in expiry_groups:
+            expiry_groups[expiry_key] = []
+
+        summary = summary_map[name]
+        expiry_groups[expiry_key].append({
+            "strike": float(inst["strike"]),
+            "option_type": inst["option_type"],  # "call" or "put"
+            "T": dte / 365.0,
+            "expiry_ts": expiry_ts,
+            "bid_iv": summary.get("bid_iv"),
+            "ask_iv": summary.get("ask_iv"),
+            "mark_iv": summary.get("mark_iv"),
+            "underlying_price": summary.get("underlying_price"),
+            "mid_price": summary.get("mid_price"),
+            "bid_price": summary.get("bid_price"),
+            "ask_price": summary.get("ask_price"),
+        })
+
+    # Process each expiry
+    slices: list[MarketSlice] = []
+    for _expiry_key, opts in expiry_groups.items():
+        sl = _process_deribit_expiry(
+            opts,
+            iv_min=iv_min,
+            iv_max=iv_max,
+            z_range=z_range,
+            near_atm_threshold=near_atm_threshold,
+            min_options=min_options_per_expiry,
+        )
+        if sl is not None:
+            slices.append(sl)
+
+    slices.sort(key=lambda s: s.T)
+    return slices
+
+
+def _process_deribit_expiry(
+    opts: list[dict[str, Any]],
+    iv_min: float,
+    iv_max: float,
+    z_range: tuple[float, float],
+    near_atm_threshold: float,
+    min_options: int,
+) -> MarketSlice | None:
+    """Process a single Deribit expiry into a MarketSlice."""
+    if not opts:
+        return None
+
+    T = opts[0]["T"]
+    # Deribit underlying_price is the future price for this expiry
+    F = float(opts[0]["underlying_price"] or 0)
+    if F <= 0:
+        return None
+
+    # Group by strike: pick best quote across call/put
+    strike_data: dict[float, dict[str, Any]] = {}
+    for opt in opts:
+        K = opt["strike"]
+        mark_iv = opt["mark_iv"]
+        if mark_iv is None or mark_iv <= 0:
+            continue
+        # Deribit IVs are in percentage (e.g. 55.5 for 55.5%)
+        mark_iv_dec = mark_iv / 100.0
+
+        if mark_iv_dec < iv_min or mark_iv_dec > iv_max:
+            continue
+
+        # Derive bid/ask IVs: prefer direct fields, else approximate from prices
+        raw_bid_iv = opt.get("bid_iv")
+        raw_ask_iv = opt.get("ask_iv")
+        bid_p = opt.get("bid_price")
+        ask_p = opt.get("ask_price")
+        mid_p = opt.get("mid_price")
+
+        if raw_bid_iv and raw_bid_iv > 0 and raw_ask_iv and raw_ask_iv > 0:
+            bid_iv = raw_bid_iv / 100.0
+            ask_iv = raw_ask_iv / 100.0
+        elif bid_p and ask_p and mid_p and mid_p > 0:
+            # Approximate IV from price ratio: IV_bid ≈ mark_iv * (bid_p / mid_p)
+            bid_iv = mark_iv_dec * max(bid_p / mid_p, 0.5) if bid_p > 0 else 0.0
+            ask_iv = mark_iv_dec * min(ask_p / mid_p, 1.5) if ask_p > 0 else 0.0
+        else:
+            # Fallback: synthetic ±5% spread around mark_iv
+            bid_iv = mark_iv_dec * 0.95
+            ask_iv = mark_iv_dec * 1.05
+
+        existing = strike_data.get(K)
+        if existing is None:
+            strike_data[K] = {
+                "strike": K,
+                "mark_iv": mark_iv_dec,
+                "bid_iv": bid_iv,
+                "ask_iv": ask_iv,
+            }
+        else:
+            # Keep the quote with smaller bid-ask spread
+            old_spread = existing["ask_iv"] - existing["bid_iv"] if existing["bid_iv"] > 0 else np.inf
+            new_spread = ask_iv - bid_iv if bid_iv > 0 else np.inf
+            if new_spread < old_spread:
+                strike_data[K] = {
+                    "strike": K,
+                    "mark_iv": mark_iv_dec,
+                    "bid_iv": bid_iv,
+                    "ask_iv": ask_iv,
+                }
+
+    if len(strike_data) < min_options:
+        return None
+
+    # Sort by strike
+    sorted_strikes = sorted(strike_data.values(), key=lambda x: x["strike"])
+    strikes = np.array([d["strike"] for d in sorted_strikes])
+    mark_ivs = np.array([d["mark_iv"] for d in sorted_strikes])
+    bid_ivs = np.array([d["bid_iv"] for d in sorted_strikes])
+    ask_ivs = np.array([d["ask_iv"] for d in sorted_strikes])
+
+    k_arr = np.log(strikes / F)
+
+    # Estimate sigma_star from near-ATM mark IVs
+    sigma_star = _estimate_sigma_star(mark_ivs, k_arr, near_atm_threshold)
+    if sigma_star <= 0:
+        return None
+
+    sqrt_T = np.sqrt(T)
+    z_arr = k_arr / (sigma_star * sqrt_T)
+
+    # Filter by z range
+    mask = (z_arr >= z_range[0]) & (z_arr <= z_range[1])
+    if mask.sum() < min_options:
+        return None
+
+    strikes = strikes[mask]
+    mark_ivs = mark_ivs[mask]
+    bid_ivs = bid_ivs[mask]
+    ask_ivs = ask_ivs[mask]
+    k_arr = k_arr[mask]
+    z_arr = z_arr[mask]
+
+    # Variance space
+    has_bid = bid_ivs > iv_min
+    has_ask = ask_ivs > iv_min
+    both = has_bid & has_ask
+
+    v_mid = np.where(both, mark_ivs**2, np.nan)
+    v_bid = np.where(has_bid, bid_ivs**2, np.nan)
+    v_ask = np.where(has_ask, ask_ivs**2, np.nan)
+
+    vega_bid = np.where(has_bid, black_scholes_vega(F, strikes, T, 0.0, bid_ivs), 0.0)
+    vega_ask = np.where(has_ask, black_scholes_vega(F, strikes, T, 0.0, ask_ivs), 0.0)
 
     return MarketSlice(
         T=T,
