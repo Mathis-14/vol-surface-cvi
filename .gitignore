@@ -9,3 +9,11 @@ dist/
 build/
 notebooks/.ipynb_checkpoints/
 cvi-typescript-spec.md
+research_paper.md
+
+# Data artifacts (large parquets, kept out of git)
+data/
+
+# Generated plots (HTML surfaces, regenerable from data)
+plots/**/*.html
+.DS_Store
