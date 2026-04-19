@@ -307,6 +307,95 @@ def _process_expiry(
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# Parquet snapshot loader (consolidated historical data)
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def load_options_from_snapshot(
+    df_snapshot: pd.DataFrame,
+    snapshot_ts: pd.Timestamp | None = None,
+    min_dte: int = 3,
+    max_dte: int = 365,
+    iv_min: float = 0.05,
+    iv_max: float = 5.00,
+    z_range: tuple[float, float] = (-6.0, 6.0),
+    near_atm_threshold: float = 0.10,
+    min_options_per_expiry: int = 8,
+) -> list[MarketSlice]:
+    """Convert one Deribit parquet snapshot into a list of MarketSlice.
+
+    The parquet schema carries `mark_iv` (decimal), `underlying_price`,
+    `mark_price`, `bid_price`, `ask_price`, `strike`, `type` ('C' or 'P'),
+    `expiry_date`, and `snapshot_timestamp`. We re-map those fields to the
+    dict shape consumed by `_process_deribit_expiry`, which already handles
+    IV filtering, sigma_star estimation, z-range filtering, and vega
+    computation.
+    """
+    if df_snapshot.empty:
+        return []
+
+    if snapshot_ts is None:
+        snapshot_ts = pd.to_datetime(df_snapshot["snapshot_timestamp"].iloc[0])
+    now = pd.Timestamp(snapshot_ts)
+    if now.tzinfo is None:
+        now = now.tz_localize("UTC")
+
+    expiries = pd.to_datetime(df_snapshot["expiry_date"]).dt.tz_localize(None)
+    now_naive = now.tz_convert("UTC").tz_localize(None)
+    dte_days = (expiries - now_naive).dt.total_seconds() / 86400.0
+
+    df = df_snapshot.copy()
+    df["_dte"] = dte_days.values
+    df = df[(df["_dte"] >= min_dte) & (df["_dte"] <= max_dte)]
+    if df.empty:
+        return []
+
+    slices: list[MarketSlice] = []
+    for _expiry, grp in df.groupby("expiry_date"):
+        dte = float(grp["_dte"].iloc[0])
+        T = dte / 365.0
+        underlying = float(grp["underlying_price"].iloc[0])
+
+        opts: list[dict[str, Any]] = []
+        for row in grp.itertuples(index=False):
+            mark_iv = getattr(row, "mark_iv", None)
+            if mark_iv is None or not np.isfinite(mark_iv) or mark_iv <= 0:
+                continue
+            opt_type = "call" if str(row.type).upper().startswith("C") else "put"
+            bid_p = float(getattr(row, "bid_price", 0.0) or 0.0)
+            ask_p = float(getattr(row, "ask_price", 0.0) or 0.0)
+            mark_p = float(getattr(row, "mark_price", 0.0) or 0.0)
+            mid_p = mark_p if mark_p > 0 else ((bid_p + ask_p) / 2 if bid_p > 0 and ask_p > 0 else 0.0)
+            opts.append({
+                "strike": float(row.strike),
+                "option_type": opt_type,
+                "T": T,
+                "expiry_ts": None,
+                "bid_iv": None,
+                "ask_iv": None,
+                "mark_iv": float(mark_iv),  # already in percentage, matches Deribit API
+                "underlying_price": underlying,
+                "mid_price": mid_p,
+                "bid_price": bid_p,
+                "ask_price": ask_p,
+            })
+
+        sl = _process_deribit_expiry(
+            opts,
+            iv_min=iv_min,
+            iv_max=iv_max,
+            z_range=z_range,
+            near_atm_threshold=near_atm_threshold,
+            min_options=min_options_per_expiry,
+        )
+        if sl is not None:
+            slices.append(sl)
+
+    slices.sort(key=lambda s: s.T)
+    return slices
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # Deribit BTC data pipeline
 # ══════════════════════════════════════════════════════════════════════════
 
