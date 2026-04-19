@@ -41,6 +41,8 @@ class CVISolver:
         result = CVIResult()
         prev_weights: dict[float, np.ndarray] | None = None
         curr_weights: dict[float, np.ndarray] = {}
+        last_change = 0.0
+        early_exit = False
 
         for iteration in range(config.max_iter):
             # Update butterfly parameters from iteration 1 onward
@@ -54,41 +56,46 @@ class CVISolver:
 
             status = str(builder.problem.status)
             if builder.problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+                # Solver failure: bail out, keep last good weights if any.
                 result.solver_status = status
                 result.converged = False
                 result.iterations = iteration + 1
-                # Keep last good weights if available
                 if prev_weights is not None:
                     result.weights = prev_weights
                 return result
 
             curr_weights = builder.extract_weights()
 
-            # Check convergence (from iteration 1 onward)
+            # Track weight drift (informational; not a stopping criterion).
             if iteration > 0 and prev_weights is not None:
-                max_change = _relative_weight_change(prev_weights, curr_weights)
-                if max_change < config.convergence_tol:
-                    result.converged = True
+                last_change = _relative_weight_change(prev_weights, curr_weights)
+                if last_change < config.convergence_tol:
+                    # Optional informational early-exit: weights stopped moving.
                     result.iterations = iteration + 1
+                    early_exit = True
                     break
 
             prev_weights = curr_weights
 
-        # Final result
-        if not result.converged:
+        if not early_exit:
             result.iterations = config.max_iter
         result.weights = curr_weights
         result.solver_status = str(builder.problem.status)
         result.objective_value = float(builder.problem.value)
+        result.final_weight_change = last_change
 
         # Convert to CVI parameters
         for T, w in result.weights.items():
             result.cvi_params[T] = basis.bspline_to_cvi(w)
 
-        # Check butterfly violations on fine grid
+        # Paper-faithful success criterion (Deschâtres 2026, "PDF >= 0 between
+        # z_0 and z_{n-1}"): the calibration is "converged" iff the final
+        # surface is arbitrage-free on the fine PDF check grid. Weight-norm
+        # convergence is not a paper requirement.
         result.butterfly_violations = check_butterfly_violations(
             result.weights, basis, slices, config.n_pdf_check
         )
+        result.converged = sum(result.butterfly_violations.values()) == 0
 
         return result
 

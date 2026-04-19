@@ -49,6 +49,7 @@ class CalibrationReport:
     butterfly_violations: dict[float, int] = field(default_factory=dict)
     calendar_violations: int = 0
     variance_positive: bool = True
+    final_weight_change: float = 0.0  # informational: relative weight drift at last iter
 
 
 def compute_chi_squared(
@@ -153,6 +154,7 @@ def build_report(
     report.butterfly_violations = result.butterfly_violations
     report.calendar_violations = check_calendar_violations(result, basis, slices)
     report.variance_positive = check_variance_positivity(result, basis)
+    report.final_weight_change = result.final_weight_change
 
     return report
 
@@ -164,8 +166,10 @@ def print_report(report: CalibrationReport) -> str:
         "  CVI Calibration Report",
         "=" * 65,
         f"  Solver status      : {report.solver_status}",
-        f"  Converged          : {report.converged}",
+        f"  Arbitrage-free     : {'YES' if report.converged else 'NO'} "
+        f"(paper-faithful: PDF>=0 on fine grid)",
         f"  Iterations         : {report.iterations}",
+        f"  Weight drift (info): {report.final_weight_change:.2e}",
         f"  Objective value    : {report.objective_value:.6f}",
         f"  Calibration time   : {report.calibration_time_s:.3f} s",
         "-" * 65,

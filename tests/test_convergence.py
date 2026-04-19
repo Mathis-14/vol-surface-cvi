@@ -1,8 +1,8 @@
 """Tests for Phase 3: butterfly iteration convergence.
 
-Verifies:
-1. Iteration loop converges in <= 5 iterations
-2. Weights stabilize across iterations
+Verifies (paper-faithful — Deschâtres 2026, "two iterations sufficient"):
+1. Iteration loop runs within max_iter
+2. Final surface is arbitrage-free (PDF >= 0 on fine grid) on synthetic smiles
 3. DPP compliance is maintained with Parameters
 4. Butterfly parameter updates are non-trivial after iteration 0
 """
@@ -82,13 +82,17 @@ def config_iter(knots_20: np.ndarray) -> CVIConfig:
 
 class TestConvergence:
     def test_converges_within_max_iter(self, config_iter: CVIConfig) -> None:
-        """Iteration loop must converge within max_iter iterations."""
+        """Iteration loop must complete within max_iter and yield an arbitrage-free fit."""
         slices = [make_synthetic_slice(T=90 / 365)]
         solver = CVISolver()
         result = solver.calibrate(slices, config_iter)
 
         assert result.iterations <= config_iter.max_iter
         assert "optimal" in result.solver_status.lower()
+        assert result.converged, (
+            f"Synthetic smile should be arbitrage-free; "
+            f"violations={result.butterfly_violations}"
+        )
 
     def test_converges_single_expiry(self, config_iter: CVIConfig) -> None:
         """Single expiry should converge."""

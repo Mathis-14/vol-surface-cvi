@@ -34,8 +34,8 @@ class CVIConfig:
     n_calendar_strikes: int = 20  # number of strikes for calendar spread discretization
     n_butterfly_points: int = 50  # number of points for butterfly discretization
     lambda_reg: float = 0.05  # TV regularization weight
-    max_iter: int = 5  # max butterfly iterations
-    convergence_tol: float = 1e-6  # relative weight change for convergence
+    max_iter: int = 2  # butterfly linearization iterations (Deschâtres 2026 §"Numerical Results": two iterations)
+    convergence_tol: float = 1e-6  # informational early-exit tol on relative weight change
     n_pdf_check: int = 500  # fine grid size for PDF verification
 
 
@@ -46,10 +46,11 @@ class CVIResult:
     weights: dict[float, np.ndarray] = field(default_factory=dict)  # T -> B-spline weights
     cvi_params: dict[float, np.ndarray] = field(default_factory=dict)  # T -> [v_atm, skew, c_0..c_{n-1}]
     iterations: int = 0
-    converged: bool = False
+    converged: bool = False  # paper-faithful: True iff final surface is arbitrage-free (no PDF violations)
     solver_status: str = ""
     objective_value: float = 0.0
     butterfly_violations: dict[float, int] = field(default_factory=dict)  # T -> count
+    final_weight_change: float = 0.0  # informational: ||w_k - w_{k-1}||_inf / ||w_k||_inf at final iter
 
 
 @dataclass
