@@ -14,7 +14,14 @@ import numpy as np
 import pytest
 
 from cvi.basis import CVIBasis
-from cvi.qp_builder import butterfly_g, check_d1d2_condition, edge_s_bounds
+from cvi.qp_builder import (
+    CVIQPBuilder,
+    butterfly_dg_dv,
+    butterfly_g,
+    check_d1d2_condition,
+    edge_bound_linearized,
+    edge_s_bounds,
+)
 from cvi.solver import CVISolver, check_butterfly_violations
 from cvi.types import CVIConfig, MarketSlice
 
@@ -151,6 +158,31 @@ class TestPDFNonNegativity:
 
 
 class TestCalendarArbitrage:
+    @pytest.mark.parametrize("later_forward", [100.0, 115.0])
+    def test_calendar_keeps_forward_moneyness_fixed(
+        self, config: CVIConfig, later_forward: float
+    ) -> None:
+        early = make_slice(T=0.25)
+        later = make_slice(T=1.0, v_atm=0.0225)
+        later.F = later_forward
+        basis = CVIBasis(config.knots)
+        builder = CVIQPBuilder(basis, [early, later], config)
+
+        for sl, skew in [(early, 0.001), (later, -0.002)]:
+            params = np.zeros(basis.n_basis)
+            params[:2] = [sl.sigma_star**2, skew]
+            builder.w[sl.T].value = basis.cvi_to_bspline(params)
+
+        z_early = np.linspace(basis.knots[0], basis.knots[-1], config.n_calendar_strikes)
+        z_later = z_early * (early.sigma_star * np.sqrt(early.T)) / (
+            later.sigma_star * np.sqrt(later.T)
+        )
+        expected = early.T * (early.sigma_star**2 + 0.001 * z_early) - later.T * (
+            later.sigma_star**2 - 0.002 * z_later
+        )
+        constraint, = builder._build_calendar_constraints()
+        np.testing.assert_allclose(constraint.expr.value, expected, atol=1e-12)
+
     def test_total_variance_nondecreasing(self, config: CVIConfig) -> None:
         """Total variance v*T must not decrease across expiries."""
         slices = [
@@ -170,9 +202,7 @@ class TestCalendarArbitrage:
             sl_next = sorted_slices[idx + 1]
 
             k_check = z_check * sl_j.sigma_star * np.sqrt(sl_j.T)
-            log_F_ratio = np.log(sl_j.F / sl_next.F)
-            k_adj = k_check + log_F_ratio
-            z_adj = k_adj / (sl_next.sigma_star * np.sqrt(sl_next.T))
+            z_adj = k_check / (sl_next.sigma_star * np.sqrt(sl_next.T))
             z_adj = np.clip(z_adj, basis.knots[0], basis.knots[-1])
 
             tv_j = sl_j.T * basis.eval(z_check, result.weights[sl_j.T])
@@ -265,6 +295,34 @@ class TestEdgeConditions:
 
 
 class TestButterflyMath:
+    @pytest.mark.parametrize("variance", [0.04, 1e-10])
+    def test_butterfly_variance_derivative(self, variance: float) -> None:
+        v = np.full(3, variance)
+        s = np.array([-0.5, 0.25, 0.1])
+        k = np.array([-0.2, 0.0, 0.3])
+        v_star, T = 0.04, 0.25
+        step = variance * 1e-5
+        expected = (
+            butterfly_g(v + step, s, k, v_star, T)
+            - butterfly_g(v - step, s, k, v_star, T)
+        ) / (2 * step)
+        np.testing.assert_allclose(
+            butterfly_dg_dv(v, s, k, v_star, T), expected, rtol=1e-7
+        )
+
+    @pytest.mark.parametrize("variance", [0.04, 1e-10])
+    @pytest.mark.parametrize(("which", "index"), [("lower", 0), ("upper", 1)])
+    def test_edge_bound_variance_derivative(self, variance: float, which: str, index: int) -> None:
+        k, v_star, T = 0.6, 0.04, 0.25
+        step = variance * 1e-5
+        expected = (
+            edge_s_bounds(variance + step, k, v_star, T)[index]
+            - edge_s_bounds(variance - step, k, v_star, T)[index]
+        ) / (2 * step)
+        bound, derivative = edge_bound_linearized(variance, k, v_star, T, which)
+        assert bound == edge_s_bounds(variance, k, v_star, T)[index]
+        assert derivative == pytest.approx(expected, rel=1e-7)
+
     def test_butterfly_g_at_atm(self) -> None:
         """At ATM (k=0), g should be finite and well-defined."""
         v = np.array([0.04])

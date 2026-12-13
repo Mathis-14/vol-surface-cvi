@@ -65,10 +65,12 @@ def butterfly_dg_ds(
 def butterfly_dg_dv(
     v: np.ndarray, s: np.ndarray, k: np.ndarray, v_star: float, T: float, dv: float = 1e-8
 ) -> np.ndarray:
-    """Numerical dg/dv (beta_2) — derivative of butterfly bound w.r.t. variance."""
-    g_plus = butterfly_g(v + dv, s, k, v_star, T)
-    g_minus = butterfly_g(v - dv, s, k, v_star, T)
-    return np.asarray((g_plus - g_minus) / (2 * dv))
+    """Analytical dg/dv (beta_2). The legacy finite-difference step dv is unused."""
+    skew_over_v = s / v
+    return np.asarray(
+        -2 * k * np.sqrt(v_star / T) * skew_over_v / v
+        + (v_star / 2) * skew_over_v**2 * (2 * k**2 / (v * T) - 1)
+    )
 
 
 def edge_s_bounds(v: float, k: float, v_star: float, T: float) -> tuple[float, float]:
@@ -97,18 +99,19 @@ def edge_bound_linearized(
     Parameters
     ----------
     which : 'lower' for z_{n-1} (right edge), 'upper' for z_0 (left edge).
+    dv : legacy finite-difference step, unused.
     """
     s_lower, s_upper = edge_s_bounds(v_ref, k, v_star, T)
     bound_ref = s_lower if which == "lower" else s_upper
 
-    s_lower_p, s_upper_p = edge_s_bounds(v_ref + dv, k, v_star, T)
-    s_lower_m, s_upper_m = edge_s_bounds(v_ref - dv, k, v_star, T)
+    # Implicitly differentiate g(v, s_bound(v)) = 0.
+    v = np.asarray(v_ref)
+    s = np.asarray(bound_ref)
+    log_moneyness = np.asarray(k)
+    dg_dv = butterfly_dg_dv(v, s, log_moneyness, v_star, T)
+    dg_ds = butterfly_dg_ds(v, s, log_moneyness, v_star, T)
 
-    bound_p = s_lower_p if which == "lower" else s_upper_p
-    bound_m = s_lower_m if which == "lower" else s_upper_m
-    ds_dv = (bound_p - bound_m) / (2 * dv)
-
-    return bound_ref, ds_dv
+    return bound_ref, float(-dg_dv / dg_ds)
 
 
 def check_d1d2_condition(v: float, k: float, T: float) -> bool:
@@ -336,7 +339,7 @@ class CVIQPBuilder:
         return constraints
 
     def _build_calendar_constraints(self) -> list[cp.Constraint]:
-        """C4: Total variance non-decreasing across expiries."""
+        """C4: Total variance non-decreasing across expiries at fixed log-forward moneyness."""
         constraints: list[cp.Constraint] = []
         r = self.config.n_calendar_strikes
         z_0 = self.basis.knots[0]
@@ -350,13 +353,11 @@ class CVIQPBuilder:
 
             z_cal = np.linspace(z_0, z_n, r)
             k_cal = z_cal * sl_j.sigma_star * np.sqrt(sl_j.T)
-            log_F_ratio = np.log(sl_j.F / sl_next.F)
-            k_adj = k_cal + log_F_ratio
-            z_adj = k_adj / (sl_next.sigma_star * np.sqrt(sl_next.T))
-            z_adj_clipped = np.clip(z_adj, z_0, z_n)
+            z_next = k_cal / (sl_next.sigma_star * np.sqrt(sl_next.T))
+            z_next_clipped = np.clip(z_next, z_0, z_n)
 
             B_j = self.basis.design_matrix(z_cal, deriv=0)
-            B_next = self.basis.design_matrix(z_adj_clipped, deriv=0)
+            B_next = self.basis.design_matrix(z_next_clipped, deriv=0)
 
             constraints.append(sl_j.T * (B_j @ w_j) <= sl_next.T * (B_next @ w_next))
 
